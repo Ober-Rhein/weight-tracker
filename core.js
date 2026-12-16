@@ -9,6 +9,11 @@ const today = () => ds(new Date());
 const r5 = x => Math.round(x / 5) * 5;
 const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
 const KPK = 7700; // 每公斤体重约 7700 kcal
+// 每日备注标签；WATER 里的会让体重因水分/钠短期上涨
+const TAGS = ['训练', '外食', '喝酒', '高盐', '睡得差', '生理期', '压力大'];
+const WATER = ['外食', '喝酒', '高盐', '生理期'];
+const cleanTags = t => Array.isArray(t) ? TAGS.filter(x => t.includes(x)) : [];
+const tagText = o => Object.entries(o || {}).filter(([, n]) => n).sort((a, b) => b[1] - a[1]).map(([t, n]) => t + ' ' + n + ' 次').join('、');
 
 const PROFILE = {sex: 'm', age: 30, height: 170};
 const PHASE = {phase: 'cut', startWeight: 70, targetWeight: 66, startDate: '2026-01-01', endDate: null, weeks: 12,
@@ -24,7 +29,7 @@ function cleanPhase(p){
   for(const k of PHASE_KEYS) o[k] = p[k] ?? PHASE[k];
   o.phase = o.phase === 'bulk' ? 'bulk' : 'cut';
   o.result = p.result && typeof p.result === 'object' ? {ok: !!p.result.ok, reason: String(p.result.reason || ''), at: String(p.result.at || '')} : null;
-  o.goalSeen = !!p.goalSeen; o.prompt = typeof p.prompt === 'string' ? p.prompt : null;
+  o.goalSeen = !!p.goalSeen; o.lastReport = Number.isInteger(p.lastReport) ? p.lastReport : -1; o.prompt = typeof p.prompt === 'string' ? p.prompt : null;
   o.adj = Array.isArray(p.adj) ? p.adj.filter(a => a && Number.isInteger(a.wk)).map(a => ({wk: a.wk, prev: +a.prev, carbs: +a.carbs, why: String(a.why || ''), at: String(a.at || '')})) : [];
   return o;
 }
@@ -108,7 +113,8 @@ function weeks(s, logs){
   for(const [k, l] of entries(logs)){
     const t = dn(k); if(t < st || t > endN) continue;
     const i = Math.floor((t - st) / 7);
-    const m = map[i] ||= {w: [], k: [], c: []};
+    const m = map[i] ||= {w: [], k: [], c: [], t: {}};
+    for(const tg of l.tags || []) m.t[tg] = (m.t[tg] || 0) + 1;
     if(l.w != null) m.w.push(l.w); if(l.kcal != null) m.k.push(l.kcal); if(l.c != null) m.c.push(l.c);
   }
   const lastDay = Math.min(now, endN);
@@ -116,11 +122,11 @@ function weeks(s, logs){
   const out = [];
   let prev = s.startWeight, prevI = -0.5; // 起始体重视为第 1 周前半周的参照
   for(let i = 0; i <= maxI; i++){
-    const m = map[i] || {w: [], k: [], c: []};
+    const m = map[i] || {w: [], k: [], c: [], t: {}};
     const avg = mean(m.w), gap = i - prevI, carbs = carbsForWeek(s, i);
     const wEnd = Math.min(st + 7 * i + 6, endN);
     out.push({i, start: fromDn(st + 7 * i), end: fromDn(wEnd), n: m.w.length, avg,
-      kcal: mean(m.k), c: mean(m.c), done: wEnd < now || (!!s.endDate && wEnd === endN),
+      kcal: mean(m.k), c: mean(m.c), tags: m.t, water: WATER.reduce((a, x) => a + (m.t[x] || 0), 0), done: wEnd < now || (!!s.endDate && wEnd === endN),
       delta: avg != null ? avg - prev : null, expected: rt * gap, gap,
       planCarbs: carbs, planKcal: dayTarget(s, carbs).kcal});
     if(avg != null && m.w.length >= 2){ prev = avg; prevI = i; }
@@ -156,6 +162,10 @@ function advise(s, w){
   };
   if(w.n < 3) return res(0, `这周只称了 ${w.n} 次，数据不足以判断，先保持当前碳水，尽量每天早上称重。`, '数据不足');
   if(prog < r * 0.6){
+    if(w.water >= 2){
+      const wt = tagText(Object.fromEntries(WATER.map(x => [x, w.tags[x] || 0])));
+      return res(0, `${progTxt}，看起来偏慢。但这周有 ${wt}，这些都会让身体暂时多存水分和钠，体重短期虚高。先保持碳水，下周看周均有没有回落再决定。`, '水分波动，先保持');
+    }
     if(w.kcal != null){
       const gapK = w.kcal - plan;
       if(cut && gapK > 150) return res(0, `${progTxt}，偏慢，但这周日均实际摄入比计划高约 ${Math.round(gapK)} kcal。先把摄入执行到计划 ${plan} kcal，再看一周，暂不降碳水。`, '先执行到位');
@@ -228,6 +238,10 @@ function review(s, logs){
   const ma = rolling(Object.fromEntries(E));
   const L = [];
   const lr = Math.round(E.length / days * 100);
+  const TT = {}; for(const [, l] of inWin) for(const tg of l.tags || []) TT[tg] = (TT[tg] || 0) + 1;
+  const outN = (TT['外食'] || 0) + (TT['喝酒'] || 0);
+  if(outN >= Math.max(4, days / 7 * 1.5)) L.push(`这一阶段外食和喝酒一共 ${outN} 次，大约每周 ${(outN / (days / 7)).toFixed(1)} 次。下次提前想好外食怎么点，会轻松很多。`);
+  else if((TT['睡得差'] || 0) >= days / 7 * 2) L.push(`睡得差记了 ${TT['睡得差']} 次。睡眠不足会让人更饿、恢复变慢，下个阶段试着早点睡。`);
   L.push(lr >= 85 ? `称重打卡率 ${lr}%，数据很可靠，这是最难得的习惯。` : lr >= 60 ? `称重打卡率 ${lr}%，再规律一点，周平均会更准。` : `称重打卡率只有 ${lr}%。下次把体重秤放在床边，起床第一件事就称。`);
   if(K.length >= 5){
     const d = Math.round(kcalDiff);
@@ -263,9 +277,9 @@ function streaks(checks, todayStr){
   for(const x of all){ run = prev === x - 1 ? run + 1 : 1; best = Math.max(best, run); prev = x; }
   return {cur, best, total: on.size, todayDone: on.has(t), first: all.length ? fromDn(all[0]) : null};
 }
-const CSV_COLS = ['date', 'weight', 'kcal', 'carbs', 'protein', 'fat'];
+const CSV_COLS = ['date', 'weight', 'kcal', 'carbs', 'protein', 'fat', 'tags'];
 function toCsv(logs){
-  return CSV_COLS.join(',') + '\n' + entries(logs).map(([k, l]) => [k, l.w, l.kcal, l.c, l.p, l.f].map(v => v ?? '').join(',')).join('\n') + '\n';
+  return CSV_COLS.join(',') + '\n' + entries(logs).map(([k, l]) => [k, l.w, l.kcal, l.c, l.p, l.f, (l.tags || []).join('|')].map(v => v ?? '').join(',')).join('\n') + '\n';
 }
 
 function parseImport(text, state){
@@ -284,7 +298,7 @@ function parseImport(text, state){
     next.u = now;
     for(const [k, l] of Object.entries(m.logs)){
       if(!okDate(k) || !l || typeof l !== 'object') continue;
-      next.logs[k] = l.del ? {del: true, u: now} : {w: n(l.w), kcal: n(l.kcal), c: n(l.c), p: n(l.p), f: n(l.f), u: now};
+      next.logs[k] = l.del ? {del: true, u: now} : {w: n(l.w), kcal: n(l.kcal), c: n(l.c), p: n(l.p), f: n(l.f), tags: cleanTags(l.tags), u: now};
       keys.push(k);
     }
     const ckeys = Object.keys(m.checks); for(const k of ckeys) next.checks[k] = {...m.checks[k], u: now};
@@ -299,7 +313,7 @@ function parseImport(text, state){
     const k = (v[idx('date')] || '').replace(/\//g, '-').replace(/^(\d{4})-(\d{1,2})-(\d{1,2})$/, (_, y, m, d) => y + '-' + pad(m) + '-' + pad(d));
     if(!okDate(k)) continue;
     const g = c => idx(c) >= 0 ? n(v[idx(c)]) : null;
-    next.logs[k] = {w: g('weight'), kcal: g('kcal'), c: g('carbs'), p: g('protein'), f: g('fat'), u: now};
+    next.logs[k] = {w: g('weight'), kcal: g('kcal'), c: g('carbs'), p: g('protein'), f: g('fat'), tags: cleanTags((idx('tags') >= 0 ? v[idx('tags')] || '' : '').split('|')), u: now};
     keys.push(k);
   }
   if(!keys.length) return {ok: false, msg: 'CSV 里没有可识别的日期行'};
@@ -307,5 +321,5 @@ function parseImport(text, state){
 }
 
 root.WT = {PROFILE, PHASE, PROFILE_KEYS, PHASE_KEYS, blank, newId, cleanPhase, migrate, active, full, ds, pd, dn, fromDn, today, mean,
-  rate, phaseEnd, calc, recWeeks, carbsFromKcal, dayTarget, entries, rolling, weeks, status, advise, estTdee, summary, review, streaks, toCsv, parseImport, carbsForWeek};
+  rate, phaseEnd, calc, recWeeks, carbsFromKcal, dayTarget, entries, rolling, weeks, status, advise, estTdee, summary, review, streaks, toCsv, TAGS, WATER, cleanTags, tagText, parseImport, carbsForWeek};
 })(typeof window !== 'undefined' ? window : globalThis);
